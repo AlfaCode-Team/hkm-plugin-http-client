@@ -60,6 +60,22 @@ final class CurlHttpClient implements HttpClientPort
         $timeout        = (int) ($options['timeout'] ?? $this->defaultTimeout);
         $connectTimeout = (int) ($options['connect_timeout'] ?? $this->defaultConnectTimeout);
         $retry          = max(0, (int) ($options['retry'] ?? $this->defaultRetry));
+        $httpVersion    = self::resolveHttpVersion($options['http_version'] ?? null);
+
+        // 'block_private' => true says "this URL is not ours". HTTP_CLIENT_BLOCK_PRIVATE
+        // is off by default on purpose — a first-party gateway legitimately calls an
+        // internal service — but that default is wrong the moment the URL came from a
+        // USER. A webhook endpoint, an avatar to fetch, an OIDC issuer someone typed:
+        // for those, `http://169.254.169.254/latest/meta-data/` and
+        // `http://127.0.0.1:6379/` are the whole attack, and the global setting is not
+        // the caller's to change. So the CALLER declares the destination untrusted,
+        // per request, and null keeps reading the env for everyone else.
+        $blockPrivate = isset($options['block_private']) ? (bool) $options['block_private'] : null;
+
+        $maxResponseBytes = self::resolveResponseCeiling(
+            $options['max_response_bytes'] ?? null,
+            $this->maxResponseBytes,
+        );
 
         // Only idempotent verbs are auto-retried so a POST/PATCH is never
         // silently re-executed. An explicit retry_methods override can widen it.
@@ -69,7 +85,7 @@ final class CurlHttpClient implements HttpClientPort
         $attempt   = 0;
         $lastError = '';
         while (true) {
-            $result = $this->execute($method, $url, $headers, $body, $timeout, $connectTimeout);
+            $result = $this->execute($method, $url, $headers, $body, $timeout, $connectTimeout, $httpVersion, $blockPrivate, $maxResponseBytes);
 
             if ($result instanceof HttpClientResponse) {
                 // Retry transient upstream failures (5xx / 429); return anything else.
@@ -124,117 +140,168 @@ final class CurlHttpClient implements HttpClientPort
     // ── Internals ──────────────────────────────────────────────────────────────
 
     /**
+     * The response ceiling for one request: LOWER than the app-wide one, or
+     * null to use it.
+     *
+     * A per-request value can only lower it. The app-wide limit is an OOM guard
+     * for this process, and a caller is not entitled to spend more of its
+     * memory than the operator allowed — so a request asking for 1 GB against a
+     * 32 MB limit gets 32 MB, not 1 GB. Non-positive and non-numeric values
+     * fall back to the app-wide limit rather than to zero, because a ceiling of
+     * zero would abort every response including an empty one.
+     */
+    private static function resolveResponseCeiling(mixed $requested, int $appWide): ?int
+    {
+        if ($requested === null || !is_numeric($requested)) {
+            return null;
+        }
+
+        $requested = (int) $requested;
+
+        if ($requested < 1) {
+            return null;
+        }
+
+        return min($appWide, $requested);
+    }
+
+    /**
      * Reject a URL that must never be fetched. Returns an error string (the
      * transport-failure channel this class already uses) or null to proceed.
      *
-     * TWO LAYERS, both needed:
+     * The policy itself — and, just as importantly, the ADDRESS PINNING that
+     * makes it hold — now lives in OutboundTarget, because a check that does not
+     * constrain the eventual connection is only half a guard. See that class.
      *
-     *  1. Scheme. Only http/https. CURLOPT_PROTOCOLS below enforces this at the
-     *     curl level too, but rejecting here gives a clear message instead of a
-     *     bare curl error, and covers builds where the constant is missing.
-     *
-     *  2. Link-local addresses (169.254.0.0/16, fe80::/10). This is where every
-     *     cloud provider parks its instance-metadata service — AWS, GCP, Azure
-     *     and DigitalOcean all answer on 169.254.169.254, handing out IAM
-     *     credentials to anything that asks. It is the single highest-value SSRF
-     *     target and has no legitimate use from application code, so it is
-     *     blocked unconditionally.
-     *
-     * Broader private-range blocking (10/8, 172.16/12, 192.168/16, 127/8) is
-     * OPT-IN via HTTP_CLIENT_BLOCK_PRIVATE, because service-to-service calls to
-     * internal hosts are a normal, intended use of this client — defaulting it
-     * on would break them silently.
-     *
-     * KNOWN LIMIT: the host is resolved here and again by curl, so a DNS-rebind
-     * attack can still slip between the two checks. Closing that needs
-     * CURLOPT_RESOLVE pinning to the address verified here; it is not attempted
-     * yet and is tracked separately.
+     * Kept as a named shim because it is the documented seam the guard's own
+     * regression test drives, and because a one-line delegation is a cheaper
+     * thing to keep than a test rewritten to reach past it.
      */
     private static function assertUrlIsAllowed(string $url): ?string
     {
-        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
-        if (!in_array($scheme, ['http', 'https'], true)) {
-            return "Refusing to request [{$url}]: only http and https are allowed.";
-        }
-
-        $host = (string) parse_url($url, PHP_URL_HOST);
-        if ($host === '') {
-            return "Refusing to request [{$url}]: no host.";
-        }
-
-        $blockPrivate = filter_var(
-            \function_exists('env') ? (env('HTTP_CLIENT_BLOCK_PRIVATE') ?? false) : false,
-            FILTER_VALIDATE_BOOL,
-        );
-
-        foreach (self::resolveHost($host) as $ip) {
-            if (self::isLinkLocal($ip)) {
-                return "Refusing to request [{$url}]: {$ip} is link-local "
-                     . '(cloud instance-metadata range).';
-            }
-
-            if ($blockPrivate && !filter_var(
-                $ip,
-                FILTER_VALIDATE_IP,
-                FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE,
-            )) {
-                return "Refusing to request [{$url}]: {$ip} is a private or reserved address "
-                     . '(HTTP_CLIENT_BLOCK_PRIVATE is on).';
-            }
-        }
-
-        return null;
+        return OutboundTarget::evaluate($url)->rejection;
     }
 
-    /** @return list<string> every address $host resolves to (the literal, if it is one) */
-    private static function resolveHost(string $host): array
+    /**
+     * Map an `http_version` option onto a cURL constant.
+     *
+     * WHY THIS IS OPT-IN AND WHY IT EXISTS AT ALL
+     * -------------------------------------------
+     * Nothing here used to set `CURLOPT_HTTP_VERSION`, so every request took
+     * libcurl's default — HTTP/2 over TLS since 7.62. That is the right default
+     * and it stays: passing no option changes nothing.
+     *
+     * But some APIs REQUIRE a version rather than preferring one. Apple's
+     * push service is the clear case: "Use HTTP/2 and TLS 1.2 or later to
+     * establish a connection." On a cURL built without nghttp2, the default
+     * silently falls back to HTTP/1.1, APNs refuses the connection, and the
+     * failure looks like a network fault rather than a missing library. A
+     * caller that can say `'http_version' => '2'` gets to find that out at the
+     * point of the call instead.
+     *
+     * An unrecognised value is IGNORED rather than rejected: this is a
+     * transport hint, and failing an outbound request over a typo in an
+     * optional option would be a worse outcome than sending it on the default.
+     *
+     * @return int|null a CURL_HTTP_VERSION_* constant, or null to leave the default
+     */
+    private static function resolveHttpVersion(mixed $value): ?int
     {
-        $host = trim($host, '[]'); // IPv6 literals arrive bracketed
-
-        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
-            return [$host];
+        if ($value === null || $value === '') {
+            return null;
         }
 
-        $records = @dns_get_record($host, DNS_A | DNS_AAAA) ?: [];
-        $ips     = [];
-        foreach ($records as $r) {
-            if (isset($r['ip']))   { $ips[] = $r['ip']; }
-            if (isset($r['ipv6'])) { $ips[] = $r['ipv6']; }
+        // An INTEGER IS A VERSION NUMBER, NOT A CURL CONSTANT.
+        //
+        // This read raw integers as cURL constants, which is a trap rather than
+        // a convenience: `CURL_HTTP_VERSION_1_1` happens to be 2, so a caller
+        // writing the obvious `'http_version' => 2` meaning HTTP/2 got HTTP/1.1
+        // — the opposite of what they asked for, with no error. Against a
+        // service that requires HTTP/2 that is a broken connection blamed on
+        // the network. Numbers now go through the same table as their strings,
+        // so 2 means 2.
+        if (\is_int($value) || \is_float($value)) {
+            $value = (string) $value;
         }
 
-        // A name that does not resolve is curl's problem, not a policy failure.
-        return $ips;
-    }
-
-    /** 169.254.0.0/16 or fe80::/10 — where cloud metadata services live. */
-    private static function isLinkLocal(string $ip): bool
-    {
-        if (str_starts_with($ip, '169.254.')) {
-            return true;
+        if (!\is_string($value)) {
+            return null;
         }
 
-        $packed = @inet_pton($ip);
-        if ($packed === false || strlen($packed) !== 16) {
-            return false;
-        }
-
-        // fe80::/10 — first 10 bits are 1111111010.
-        return (ord($packed[0]) === 0xFE) && ((ord($packed[1]) & 0xC0) === 0x80);
+        return match (strtolower(trim($value))) {
+            '1.0', 'http/1.0'       => \CURL_HTTP_VERSION_1_0,
+            '1.1', 'http/1.1'       => \CURL_HTTP_VERSION_1_1,
+            // 2TLS asks for HTTP/2 over TLS and HTTP/1.1 over cleartext, which
+            // is what a caller means by "2" in practice — an h2c upgrade on
+            // plain HTTP is not something any of these APIs offer.
+            '2', '2.0', 'http/2'    => \defined('CURL_HTTP_VERSION_2TLS')
+                ? \CURL_HTTP_VERSION_2TLS
+                : (\defined('CURL_HTTP_VERSION_2_0') ? \CURL_HTTP_VERSION_2_0 : null),
+            '2-prior-knowledge'     => \defined('CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE')
+                ? \CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE
+                : null,
+            '3'                     => \defined('CURL_HTTP_VERSION_3') ? \CURL_HTTP_VERSION_3 : null,
+            default                 => null,
+        };
     }
 
     /**
      * @param string[] $headers
      * @return HttpClientResponse|string  response on success, error message on transport failure
      */
-    private function execute(string $method, string $url, array $headers, ?string $body, int $timeout, int $connectTimeout): HttpClientResponse|string
+    private function execute(string $method, string $url, array $headers, ?string $body, int $timeout, int $connectTimeout, ?int $httpVersion = null, ?bool $blockPrivate = null, ?int $maxResponseBytes = null): HttpClientResponse|string
     {
-        // SSRF guard — see assertUrlIsAllowed(). Runs BEFORE curl is touched.
-        if (($rejection = self::assertUrlIsAllowed($url)) !== null) {
-            return $rejection;
+        // SSRF guard — see OutboundTarget. Runs BEFORE curl is touched, and
+        // hands back the exact addresses curl is then pinned to below, so the
+        // check and the connection cannot disagree about where this is going.
+        //
+        // $blockPrivate is null for an ordinary call, which reads
+        // HTTP_CLIENT_BLOCK_PRIVATE, and true when the caller has declared the
+        // destination untrusted ('block_private' => true). It is re-evaluated on
+        // every retry rather than once per request() — deliberately, because a
+        // name that resolved publicly on the first attempt and privately on the
+        // second IS the rebinding attack, and caching the verdict across
+        // attempts would hand it the exact window it needs.
+        $target = OutboundTarget::evaluate($url, $blockPrivate);
+        if ($target->isRefused()) {
+            return (string) $target->rejection;
+        }
+
+        // An empty method or URL is a caller bug, and refusing it here is what
+        // makes both provably non-empty for curl_setopt_array() — which types
+        // CURLOPT_URL and CURLOPT_CUSTOMREQUEST as non-empty-string. Reaching
+        // curl with either one empty produces a request to the current
+        // directory or with a blank verb, neither of which is what any caller
+        // meant.
+        if ($url === '' || $method === '') {
+            return 'a request needs both a method and a URL; this one was missing '
+                . ($url === '' ? 'the URL' : 'the method');
         }
 
         $ch = curl_init();
-        curl_setopt_array($ch, [
+
+        // ── NEVER build this array with `...` UNPACKING ─────────────────────
+        //
+        // cURL option constants are INTEGERS, and PHP's array unpacking
+        // RENUMBERS integer keys. So a conditional option written as
+        //
+        //     ...(defined('CURLOPT_PROTOCOLS_STR')
+        //         ? [CURLOPT_PROTOCOLS_STR => 'http,https'] : [...]),
+        //
+        // did not set option 10318. It landed on the array's next free integer
+        // key — 19914 — which is `CURLOPT_BINARYTRANSFER`, a no-op PHP has
+        // ignored since 5.1.3. No error, no warning, and the protocol
+        // restriction below was therefore NEVER APPLIED: the guard whose whole
+        // purpose is to stop `file:///etc/passwd` being fetched through a
+        // caller-influenced URL was silently inert on every build.
+        //
+        // It surfaced only when a SECOND conditional option was added, because
+        // the next free key after that (19915) matches no cURL option at all,
+        // so curl_setopt_array() rejected the whole array and every outbound
+        // request failed at once. A loud failure uncovering a silent one.
+        //
+        // Conditional options are therefore assigned EXPLICITLY, below.
+        $options = [
             CURLOPT_URL            => $url,
             CURLOPT_CUSTOMREQUEST  => $method,
             CURLOPT_RETURNTRANSFER => true,
@@ -247,26 +314,58 @@ final class CurlHttpClient implements HttpClientPort
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_ACCEPT_ENCODING => '',   // negotiate + transparently decode gzip/deflate
             CURLOPT_NOSIGNAL        => true, // no SIGALRM DNS timeout in threaded/Swoole SAPIs
+        ];
 
-            // Restrict the protocol set. Unrestricted, curl happily serves
-            // file:///etc/passwd, plus gopher://, dict:// and scp:// — so any
-            // caller-influenced URL was a local file read. An HTTP client port
-            // has no legitimate use for any of them.
-            //
-            // CURLOPT_PROTOCOLS is deprecated in favour of the _STR form; set
-            // whichever this build understands.
-            ...(defined('CURLOPT_PROTOCOLS_STR')
-                ? [CURLOPT_PROTOCOLS_STR => 'http,https']
-                : [CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS]),
-        ]);
+        // Restrict the protocol set. Unrestricted, curl happily serves
+        // file:///etc/passwd, plus gopher://, dict:// and scp:// — so any
+        // caller-influenced URL was a local file read. An HTTP client port has
+        // no legitimate use for any of them.
+        //
+        // CURLOPT_PROTOCOLS is deprecated in favour of the _STR form; set
+        // whichever this build understands.
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            $options[CURLOPT_PROTOCOLS_STR] = 'http,https';
+        } else {
+            $options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        }
+
+        // Only set when the CALLER asked. Left alone, libcurl keeps its own
+        // default (HTTP/2 over TLS since 7.62), which is what every request has
+        // always got — see resolveHttpVersion().
+        if ($httpVersion !== null) {
+            $options[CURLOPT_HTTP_VERSION] = $httpVersion;
+        }
+
+        // Pin the connection to the addresses the policy just inspected. Without
+        // this, curl resolves the host a SECOND time and may connect somewhere
+        // the guard never saw — the DNS-rebind window this class used to
+        // document as an open limitation. Null for an IP literal (the address in
+        // the URL is the one checked) and for a name this process could not
+        // resolve (nothing was checked, so there is nothing to pin).
+        //
+        // Assigned explicitly, never unpacked, for the reason spelled out above.
+        if ($target->pin !== null) {
+            $options[CURLOPT_RESOLVE] = [$target->pin];
+        }
+
+        curl_setopt_array($ch, $options);
         if ($body !== null) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
 
         // Abort mid-transfer if the response body blows past the ceiling (OOM guard).
+        //
+        // The app-wide ceiling is generous because a first-party gateway may
+        // legitimately pull a large document. A caller posting to a URL someone
+        // typed should lower it: the response from an untrusted endpoint is
+        // usually read only to log an excerpt of it, so buffering megabytes per
+        // call is pure exposure — and a hostile receiver can hold the
+        // connection open streaming filler until the ceiling is hit.
+        $ceiling = $maxResponseBytes ?? $this->maxResponseBytes;
+
         curl_setopt($ch, CURLOPT_NOPROGRESS, false);
-        curl_setopt($ch, CURLOPT_PROGRESSFUNCTION, function ($ch, $dlTotal, $dlNow): int {
-            return ($dlTotal > $this->maxResponseBytes || $dlNow > $this->maxResponseBytes) ? 1 : 0;
+        curl_setopt($ch, CURLOPT_PROGRESSFUNCTION, static function ($ch, $dlTotal, $dlNow) use ($ceiling): int {
+            return ($dlTotal > $ceiling || $dlNow > $ceiling) ? 1 : 0;
         });
 
         // NO `curl_close()`. Since PHP 8.0 a handle is a `CurlHandle` OBJECT freed by
@@ -286,7 +385,7 @@ final class CurlHttpClient implements HttpClientPort
             $aborted = curl_errno($ch) === CURLE_ABORTED_BY_CALLBACK;
             unset($ch);
             if ($aborted) {
-                return "response exceeded {$this->maxResponseBytes} byte limit";
+                return "response exceeded {$ceiling} byte limit";
             }
             return $error !== '' ? $error : 'unknown transport error';
         }

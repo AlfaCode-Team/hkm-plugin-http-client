@@ -13,6 +13,9 @@
         "php": ">=8.4",
         "alfacode-team/php-service-platform": "dev-master"
     },
+    "suggest": {
+        "ext-sockets": "Resolves outbound hosts through getaddrinfo (the system resolver), so the SSRF check sees /etc/hosts and nsswitch exactly as cURL does. Without it the fallback queries DNS directly, cannot see /etc/hosts at all, and is far slower for names DNS does not answer."
+    },
     "autoload": {
         "psr-4": {
             "Plugins\\HttpClient\\": ""
